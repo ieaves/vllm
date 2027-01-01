@@ -35,6 +35,7 @@ from vllm.utils.diffusion import validate_diffusion_sampling_params
 from vllm.utils.jsontree import json_iter_leaves
 from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.kv_hints import KvHintsEnvelope
+from vllm.v1.worker.recurrent_state_guard import MAX_NUM_RESUMABLE_STOP_TOKEN_IDS
 
 logger = init_logger(__name__)
 
@@ -553,6 +554,17 @@ class InputProcessor:
             )
             if self.tokenizer is not None:
                 sampling_params.update_from_tokenizer(self.tokenizer)
+            num_finishing_token_ids = len(sampling_params.finishing_token_ids)
+            if (
+                resumable
+                and self.model_config.has_inner_state
+                and num_finishing_token_ids > MAX_NUM_RESUMABLE_STOP_TOKEN_IDS
+            ):
+                raise VLLMValidationError(
+                    f"A streaming-input request to a recurrent model takes at most "
+                    f"{MAX_NUM_RESUMABLE_STOP_TOKEN_IDS} stop token ids including "
+                    f"EOS, got {num_finishing_token_ids}."
+                )
             if sampling_params.trace_decode_token_ids:
                 self._normalize_trace_replay_params(sampling_params, prompt_len)
         else:

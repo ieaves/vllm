@@ -83,6 +83,10 @@ from vllm.v1.worker.cpu.structured_outputs import CPUStructuredOutputsWorker
 from vllm.v1.worker.cpu.utils import CPUKVBlockZeroer, free_before_shutdown
 from vllm.v1.worker.dp_utils import coordinate_batch_across_dp
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
+from vllm.v1.worker.recurrent_state_guard import (
+    recurrent_state_guard_groups,
+    route_stop_fed_state_to_null,
+)
 from vllm.v1.worker.utils import (
     clear_layer_kv_caches,
     copy_kv_cache_blocks_inplace,
@@ -400,6 +404,10 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
                 self.device,
             )
 
+        self.recurrent_state_guard_groups = recurrent_state_guard_groups(
+            kv_cache_config.kv_cache_groups,
+            self.vllm_config.speculative_config is not None,
+        )
         self.block_tables = CPUBlockTables(
             block_sizes=block_sizes,
             max_num_reqs=self.max_num_reqs,
@@ -661,6 +669,13 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
                 num_computed_tokens=new_req_data.num_computed_tokens,
                 max_tokens=sampling_params.max_tokens if sampling_params else 1,  # type: ignore[arg-type]
                 rswa_prefix_len=rswa_prefix_len or 0,
+                stop_token_ids=(
+                    sampling_params.finishing_token_ids
+                    if new_req_data.resumable
+                    and sampling_params is not None
+                    and self.recurrent_state_guard_groups
+                    else ()
+                ),
             )
             req_index = self.req_states.req_id_to_index[req_id]
 
@@ -915,6 +930,19 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
             input_batch.idx_mapping,
             num_reqs_padded=input_batch.num_reqs_after_padding,
             num_computed_tokens=self.req_states.num_computed_tokens,
+        )
+        route_stop_fed_state_to_null(
+            block_tables,
+            self.recurrent_state_guard_groups,
+            input_batch.idx_mapping,
+            input_batch.idx_mapping_np,
+            input_batch.seq_lens,
+            input_batch.cu_num_logits,
+            self.req_states.prefill_len,
+            self.req_states.last_sampled_tokens,
+            self.req_states.stop_token_ids,
+            self.req_states.num_stop_token_ids,
+            self.req_states.num_stop_token_ids_np,
         )
         slot_mappings = self.block_tables.compute_slot_mappings(
             input_batch.idx_mapping,

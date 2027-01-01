@@ -297,24 +297,10 @@ def test_checkpoint_slot_is_validated(tiny_hybrid):
         driver.append("s", HEADER, 1, checkpoint_after=1)
 
 
-@pytest.mark.parametrize(
-    "async_scheduling",
-    [
-        False,
-        pytest.param(
-            True,
-            marks=pytest.mark.xfail(
-                strict=True,
-                reason="on a stop, async scheduling backs off the in-flight decode "
-                "step by count, but that step has already fed the stop token into "
-                "the recurrent state",
-            ),
-        ),
-    ],
-)
-def test_session_state_excludes_the_dropped_stop_token(
-    tiny_hybrid, monkeypatch, async_scheduling
-):
+def make_driver(
+    model: str, monkeypatch, async_scheduling: bool, **engine_kwargs
+) -> SessionDriver:
+    """Build a session driver, forcing async scheduling on if asked."""
     if async_scheduling:
         # The CPU platform turns async scheduling off; force it back on.
         update_config = cpu_platform.CpuPlatform.check_and_update_config.__func__
@@ -328,27 +314,137 @@ def test_session_state_excludes_the_dropped_stop_token(
             "check_and_update_config",
             classmethod(keep_async),
         )
-    driver = SessionDriver(
-        tiny_hybrid, max_num_seqs=4, async_scheduling=async_scheduling
-    )
+    driver = SessionDriver(model, async_scheduling=async_scheduling, **engine_kwargs)
     scheduler_config = driver.engine.vllm_config.scheduler_config
     assert scheduler_config.async_scheduling == async_scheduling
     monkeypatch.undo()
-    reference = SessionDriver(tiny_hybrid, max_num_seqs=4)
+    return driver
 
-    def stream(d: SessionDriver, stop: int) -> tuple[list[int], list]:
+
+def probe_stop_token(driver: SessionDriver, prompt: list[int], index: int) -> int:
+    """Return the token a greedy request on ``prompt`` samples at ``index``."""
+    probe = driver.append(f"probe{len(driver.logits)}", prompt, DECODE)
+    return driver.run([probe])[probe][0][index]
+
+
+def assert_logits_close(a: list[torch.Tensor], b: list[torch.Tensor], atol: float):
+    assert len(a) == len(b)
+    for x, y in zip(a, b):
+        torch.testing.assert_close(x, y, atol=atol, rtol=0)
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_session_state_excludes_the_dropped_stop_token(
+    tiny_hybrid, monkeypatch, async_scheduling
+):
+    """A session resumed after a stop matches a sync session and a fresh
+    request over the same tokens."""
+    driver = make_driver(tiny_hybrid, monkeypatch, async_scheduling, max_num_seqs=4)
+    reference = SessionDriver(tiny_hybrid, max_num_seqs=4)
+    stop = probe_stop_token(reference, HEADER + NEXT, 2)
+
+    def stream(d: SessionDriver) -> tuple[list[int], list[int], list]:
         s = d.append("s", HEADER, 1)
         d.run([s])
         d.append("s", NEXT, DECODE, stop_token_ids=[stop])
         stopped_ids, _ = d.run([s])[s]
         d.append("s", [stopped_ids[-1]] + PROVISIONAL, DECODE)
-        return d.run([s])[s]
+        return stopped_ids, *d.run([s])[s]
 
-    probe = reference.append("probe", HEADER + NEXT, DECODE)
-    stop = reference.run([probe])[probe][0][2]
-    ref_ids, ref_logits = stream(reference, stop)
-    ids, logits = stream(driver, stop)
+    ref_stopped, ref_ids, ref_logits = stream(reference)
+    stopped, ids, logits = stream(driver)
+    fresh = reference.append("fresh", HEADER + NEXT + stopped + PROVISIONAL, DECODE)
+    fresh_ids, fresh_logits = reference.run([fresh])[fresh]
 
+    assert stopped[-1] == stop
+    assert stopped == ref_stopped
+    assert ids == ref_ids == fresh_ids
+    assert_logits_close(logits, ref_logits, atol=1e-3)
+    # One prefill over the whole history rounds differently in bfloat16.
+    assert_logits_close(logits, fresh_logits, atol=0.1)
+
+
+def test_concurrent_sessions_drop_stop_tokens_under_async(tiny_hybrid, monkeypatch):
+    """Sessions stopping on different steps in shared async batches, and one
+    that runs to max_tokens, each match their own sync run."""
+    n = 6
+    driver = make_driver(tiny_hybrid, monkeypatch, True, max_num_seqs=2 * n)
+    reference = SessionDriver(tiny_hybrid, max_num_seqs=2 * n)
+    headers = [[5 + i] + HEADER for i in range(n)]
+    nexts = [[300 + i] + NEXT for i in range(n)]
+
+    def stream(
+        d: SessionDriver, prefix: str, stops: list[int | None]
+    ) -> list[tuple[list[int], list[int], list]]:
+        names = [f"{prefix}{i}" for i in range(n)]
+        sessions = [d.append(names[i], headers[i], 1) for i in range(n)]
+        d.run(sessions)
+        for i in range(n):
+            d.append(
+                names[i],
+                nexts[i],
+                DECODE,
+                stop_token_ids=None if stops[i] is None else [stops[i]],
+            )
+        stopped = d.run(sessions)
+        for name, session in zip(names, sessions):
+            d.append(name, [stopped[session][0][-1]] + PROVISIONAL, DECODE)
+        resumed = d.run(sessions)
+        return [(stopped[s][0], *resumed[s]) for s in sessions]
+
+    # Session i stops on the token its unstopped run samples at step i; the
+    # last never stops.
+    unstopped = stream(reference, "probe", [None] * n)
+    stops = [unstopped[i][0][i % DECODE] for i in range(n - 1)] + [None]
+    expected = stream(reference, "ref", stops)
+    results = stream(driver, "s", stops)
+
+    for i in range(n):
+        stopped, ids, logits = results[i]
+        ref_stopped, ref_ids, ref_logits = expected[i]
+        if stops[i] is None:
+            assert len(stopped) == DECODE
+        else:
+            assert stopped[-1] == stops[i]
+        assert stopped == ref_stopped
+        assert ids == ref_ids
+        assert_logits_close(logits, ref_logits, atol=1e-3)
+
+
+def test_checkpoint_saved_at_a_stop_under_async(tiny_hybrid, monkeypatch):
+    """A checkpoint saved when an async session parks on a stop excludes the
+    stop token, and rewinding to it matches a sync session that never
+    decoded the provisional chunk."""
+    driver = make_driver(
+        tiny_hybrid, monkeypatch, True, max_num_seqs=4, num_state_checkpoints=1
+    )
+    reference = SessionDriver(tiny_hybrid, max_num_seqs=4, num_state_checkpoints=1)
+    stop = probe_stop_token(reference, HEADER + NEXT, 2)
+
+    def rewound(d: SessionDriver) -> tuple[list[int], list[int], list]:
+        s = d.append("rb", HEADER, 1)
+        d.run([s])
+        d.append("rb", NEXT, DECODE, stop_token_ids=[stop], checkpoint_after=0)
+        stopped_ids, _ = d.run([s])[s]
+        d.append("rb", [stop] + PROVISIONAL, DECODE)
+        d.run([s])
+        d.append("rb", [stop] + NEXT[::-1], DECODE, rewind_to_checkpoint=0)
+        return stopped_ids, *d.run([s])[s]
+
+    def direct(d: SessionDriver) -> tuple[list[int], list[int], list]:
+        s = d.append("ref", HEADER, 1)
+        d.run([s])
+        d.append("ref", NEXT, DECODE, stop_token_ids=[stop])
+        stopped_ids, _ = d.run([s])[s]
+        d.append("ref", [stop] + NEXT[::-1], DECODE)
+        return stopped_ids, *d.run([s])[s]
+
+    ref_stopped, ref_ids, ref_logits = direct(reference)
+    stopped, ids, logits = rewound(driver)
+    session = next(r for r in driver.scheduler.requests.values() if r.state_checkpoints)
+
+    assert stopped[-1] == stop
+    assert stopped == ref_stopped
+    assert session.state_checkpoints[0].position == len(HEADER + NEXT + stopped) - 1
     assert ids == ref_ids
-    for x, y in zip(logits, ref_logits, strict=True):
-        torch.testing.assert_close(x, y, atol=1e-3, rtol=0)
+    assert_logits_close(logits, ref_logits, atol=1e-3)

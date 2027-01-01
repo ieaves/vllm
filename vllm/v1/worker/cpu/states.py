@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections.abc import Collection
+
 import numpy as np
 import torch
 
 from vllm.utils.torch_utils import token_ids_to_tensor
+from vllm.v1.worker.recurrent_state_guard import MAX_NUM_RESUMABLE_STOP_TOKEN_IDS
 
 
 class CPURequestState:
@@ -53,6 +56,16 @@ class CPURequestState:
         self.rswa_prefix_len = torch.zeros(
             self.max_num_reqs, dtype=torch.int32, device=device
         )
+        # Stop set of a resumable request; size 0 for every other request.
+        self.num_stop_token_ids = torch.zeros(
+            self.max_num_reqs, dtype=torch.int32, device=device
+        )
+        self.num_stop_token_ids_np = self.num_stop_token_ids.numpy()
+        self.stop_token_ids = torch.zeros(
+            (self.max_num_reqs, MAX_NUM_RESUMABLE_STOP_TOKEN_IDS),
+            dtype=torch.int32,
+            device=device,
+        )
         # total_len = prompt_len + output_len. It grows as the request progresses.
         self.total_len = torch.zeros(
             self.max_num_reqs, dtype=torch.int32, device=device
@@ -90,6 +103,7 @@ class CPURequestState:
         num_computed_tokens: int,
         max_tokens: int,
         rswa_prefix_len: int = 0,
+        stop_token_ids: Collection[int] = (),
     ) -> None:
         assert len(self.free_indices) > 0, "No free indices"
         req_idx = self.free_indices.pop()
@@ -99,6 +113,11 @@ class CPURequestState:
         self.max_seq_len[req_idx] = prompt_len + max_tokens
         self.prompt_len_np[req_idx] = prompt_len
         self.rswa_prefix_len[req_idx] = rswa_prefix_len
+        self.num_stop_token_ids_np[req_idx] = len(stop_token_ids)
+        if stop_token_ids:
+            self.stop_token_ids[req_idx, : len(stop_token_ids)] = token_ids_to_tensor(
+                list(stop_token_ids), dtype=torch.int32
+            )
         prefill_len = len(all_token_ids)
         assert prefill_len >= prompt_len, (
             f"prefill_len {prefill_len} < prompt_len {prompt_len}"

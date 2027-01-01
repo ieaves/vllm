@@ -61,6 +61,8 @@ class NewRequestData:
     replay_start: int = 0
     # Request.rswa_prefix_len; required by models with an R-SWA window.
     rswa_prefix_len: int | None = None
+    # Request.resumable.
+    resumable: bool = False
 
     @classmethod
     def from_request(
@@ -97,6 +99,7 @@ class NewRequestData:
             prefill_token_ids=prefill_token_ids,
             replay_start=request.replay_start,
             rswa_prefix_len=request.rswa_prefix_len,
+            resumable=request.resumable,
         )
 
     def __setstate__(self, state: dict) -> None:

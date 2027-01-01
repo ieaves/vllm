@@ -257,11 +257,28 @@ def _cpu_gdn_attention_nonspec(
     num_prefill_tokens = attn_metadata_i.num_prefill_tokens
 
     # all decode requests (batched)
+    decode_rows = None
     if num_decodes > 0:
         decode_mixed_qkv = mixed_qkv[:num_decode_tokens]
         decode_b = b[:num_decode_tokens]
         decode_a = a[:num_decode_tokens]
         decode_state_indices = state_indices_tensor[:num_decodes]
+        decode_cu_seqlens = query_start_loc[: num_decodes + 1]
+        live = decode_state_indices != NULL_BLOCK_ID
+        if not bool(live.all()):
+            # The C++ kernels read and write the null block instead of skipping it.
+            assert num_decode_tokens == num_decodes
+            decode_rows = live.nonzero().squeeze(1)
+            decode_mixed_qkv = decode_mixed_qkv[decode_rows]
+            decode_b = decode_b[decode_rows]
+            decode_a = decode_a[decode_rows]
+            decode_state_indices = decode_state_indices[decode_rows]
+            decode_cu_seqlens = torch.arange(
+                decode_rows.numel() + 1, dtype=query_start_loc.dtype
+            )
+            core_attn_out[:num_decode_tokens].zero_()
+
+    if num_decodes > 0 and (decode_rows is None or decode_rows.numel() > 0):
         if use_cpp_conv:
             decode_mixed_qkv = _causal_conv1d_update_cpu(
                 x=decode_mixed_qkv,
@@ -294,10 +311,13 @@ def _cpu_gdn_attention_nonspec(
             b=decode_b,
             initial_state_source=ssm_state,
             initial_state_indices=decode_state_indices,
-            cu_seqlens=query_start_loc[: num_decodes + 1],
+            cu_seqlens=decode_cu_seqlens,
             use_qk_l2norm_in_kernel=True,
         )
-        core_attn_out[:num_decode_tokens] = attn_out.squeeze(1)
+        if decode_rows is None:
+            core_attn_out[:num_decode_tokens] = attn_out.squeeze(1)
+        else:
+            core_attn_out[decode_rows] = attn_out.squeeze(1)
 
     # all prefill requests: (varlen) currently naively loops over sequences
     if num_prefills > 0:

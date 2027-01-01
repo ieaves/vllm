@@ -950,6 +950,13 @@ class SamplingParams(
         return self._stop_token_ids_set
 
     @property
+    def finishing_token_ids(self) -> frozenset[int]:
+        """Token ids whose sampling finishes the request once min_tokens is met."""
+        if self._eos_token_id is None:
+            return self._stop_token_ids_set
+        return self._stop_token_ids_set | {self._eos_token_id}
+
+    @property
     def bad_words_token_ids(self) -> list[list[int]] | None:
         # For internal use only. Backward compatibility not guaranteed
         return self._bad_words_token_ids
