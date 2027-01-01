@@ -125,7 +125,7 @@ class PrefixLMMixin(DefaultModelState):
             # A FULL graph runs one-token queries, which the blocks leave causal.
             mm_req_doc_ranges=None if cudagraph_mode == CUDAGraphMode.FULL else ranges,
             for_cudagraph_capture=for_capture,
-            rswa_prefix_lens=input_batch.prompt_lens,
+            rswa_prefix_lens=input_batch.rswa_prefix_lens,
             req_idx=input_batch.idx_mapping_np,
             ubatch_idx=ubatch_idx,
             fast_prefill=input_batch.fast_prefill,

@@ -180,7 +180,7 @@ def test_prepare_attn_binds_mrv2_inputs_per_mamba2_group(
     batch.prefill_runs_as_decode_np = None
     batch.dcp_local_seq_lens = None
     batch.positions = torch.zeros(num_tokens, dtype=torch.int64, device="cuda")
-    batch.prompt_lens = None
+    batch.rswa_prefix_lens = None
 
     metadata = state.prepare_attn(
         input_batch=batch,
@@ -291,7 +291,7 @@ def test_prepare_attn_forwards_positions(monkeypatch: pytest.MonkeyPatch) -> Non
         prefill_runs_as_decode_np=None,
         dcp_local_seq_lens=None,
         positions=positions,
-        prompt_lens=torch.tensor([1024], dtype=torch.int32),
+        rswa_prefix_lens=torch.tensor([1024], dtype=torch.int32),
         mamba_prefill_checkpoints=None,
     )
     expected_metadata = {"layer": object()}
@@ -369,7 +369,7 @@ def test_padded_prompt_tail_builds_as_spec_decode(
         prefill_runs_as_decode_np=np.array([False, True, False]),
         dcp_local_seq_lens=None,
         positions=torch.zeros(12, dtype=torch.int64),
-        prompt_lens=None,
+        rswa_prefix_lens=None,
         mamba_prefill_checkpoints=None,
     )
     build_attn_metadata = Mock(return_value={})
@@ -449,7 +449,7 @@ def _input_batch(
         seq_lens=seq_lens,
         dcp_local_seq_lens=None,
         positions=torch.zeros(num_tokens, dtype=torch.int64),
-        prompt_lens=None,
+        rswa_prefix_lens=None,
         mamba_prefill_checkpoints=None,
     )
 

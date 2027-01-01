@@ -860,6 +860,7 @@ class EngineArgs:
 
     kv_sharing_fast_prefill: bool = CacheConfig.kv_sharing_fast_prefill
     swa_bounded_replay: bool = CacheConfig.swa_bounded_replay
+    rswa_extra_retained_tokens: int = CacheConfig.rswa_extra_retained_tokens
     optimization_level: OptimizationLevel = VllmConfig.optimization_level
     performance_mode: PerformanceMode = VllmConfig.performance_mode
 
@@ -1471,6 +1472,10 @@ class EngineArgs:
         )
         cache_group.add_argument(
             "--swa-bounded-replay", **cache_kwargs["swa_bounded_replay"]
+        )
+        cache_group.add_argument(
+            "--rswa-extra-retained-tokens",
+            **cache_kwargs["rswa_extra_retained_tokens"],
         )
         cache_group.add_argument(
             "--mamba-cache-dtype", **cache_kwargs["mamba_cache_dtype"]
@@ -2412,6 +2417,7 @@ class EngineArgs:
             kv_cache_dtype_skip_layers=self.kv_cache_dtype_skip_layers,
             kv_sharing_fast_prefill=self.kv_sharing_fast_prefill,
             swa_bounded_replay=self.swa_bounded_replay,
+            rswa_extra_retained_tokens=self.rswa_extra_retained_tokens,
             mamba_cache_dtype=self.mamba_cache_dtype,
             mamba_ssm_cache_dtype=self.mamba_ssm_cache_dtype,
             mamba_block_size=self.mamba_block_size,

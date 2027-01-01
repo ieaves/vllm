@@ -719,7 +719,7 @@ class FlashAttentionMetadata:
     mm_prefix_query_range_tensor: torch.Tensor | None = None
 
     # Reference Sliding Window Attention (R-SWA) fields.
-    # rswa_prefix_lens:  per-request prompt lengths [num_reqs], int32, CUDA.
+    # rswa_prefix_lens:  per-request pinned prefix lengths [num_reqs], int32, CUDA.
     # rswa_window:       sliding window size (scalar int, for logic checks).
     # rswa_window_tensor: [1] int32 CUDA tensor — pre-allocated in build() so
     #   no CPU→CUDA copy is needed inside forward() during CUDA graph capture.
@@ -2032,7 +2032,7 @@ def _make_rswa_mask_mod():
       AND (kv_idx < prefix_len           (global prefix is always visible)
            OR  abs_q - kv_idx < window)  (generated tokens: sliding window)
 
-    aux_tensors[0]: prefix_lens [num_reqs] int32 — per-request prefill length.
+    aux_tensors[0]: prefix_lens [num_reqs] int32 — per-request pinned prefix length.
     aux_tensors[1]: rswa_window [1]        int32 — decode sliding window size.
 
     use_fast_sampling=True lets FA4 skip fully-masked KV blocks (gap blocks)

@@ -210,10 +210,10 @@ def _slice_input_batch(
         input_ids=input_batch.input_ids[tok_start:tok_stop],
         positions=input_batch.positions[tok_start:tok_stop],
         is_padding=input_batch.is_padding[tok_start:tok_stop],
-        prompt_lens=(
+        rswa_prefix_lens=(
             None
-            if input_batch.prompt_lens is None
-            else input_batch.prompt_lens[req_start:req_stop]
+            if input_batch.rswa_prefix_lens is None
+            else input_batch.rswa_prefix_lens[req_start:req_stop]
         ),
         max_seq_len_np=None,
         fast_prefill=None,

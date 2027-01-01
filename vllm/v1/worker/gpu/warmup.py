@@ -410,6 +410,7 @@ def run_mixed_prefill_decode_warmup(
             num_computed_tokens=0,
             lora_request=None,
             prefill_token_ids=decode_token_ids,
+            rswa_prefix_len=len(decode_token_ids),
         ),
     ]
     decode_prefill_output.num_scheduled_tokens = {
@@ -461,6 +462,7 @@ def run_mixed_prefill_decode_warmup(
                 num_computed_tokens=0,
                 lora_request=None,
                 prefill_token_ids=prefill_token_ids,
+                rswa_prefix_len=len(prefill_token_ids),
             )
         )
         mixed_output.num_scheduled_tokens[req_id] = prefill_len
@@ -538,6 +540,7 @@ def run_context_prefill_warmup(
             num_computed_tokens=context_len,
             lora_request=None,
             prefill_token_ids=token_ids,
+            rswa_prefix_len=len(token_ids),
         )
         for req_id in req_ids
     ]

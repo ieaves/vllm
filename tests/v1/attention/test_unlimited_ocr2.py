@@ -333,7 +333,7 @@ def test_rswa_keeps_input_and_bounds_1000_output_tokens(block_size):
     original = [b.block_id for b in manager.req_to_blocks["doc"][:prefix_blocks]]
     peak = 0
     for processed in range(prefix, prefix + 1000):
-        manager.remove_skipped_blocks("doc", processed, num_prompt_tokens=prefix)
+        manager.remove_skipped_blocks("doc", processed, rswa_prefix_len=prefix)
         manager.allocate_new_blocks("doc", processed + 1, processed + 1)
         blocks = manager.req_to_blocks["doc"]
         assert [b.block_id for b in blocks[:prefix_blocks]] == original

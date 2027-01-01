@@ -155,6 +155,13 @@ class Request:
         self.num_prompt_tokens = length_from_prompt_token_ids_or_embeds(
             self.prompt_token_ids, prompt_embeds
         )
+        # Fixed at creation: streaming updates replace `sampling_params` but
+        # never this value.
+        self.rswa_pinned_prefix_len: int | None = (
+            sampling_params.rswa_pinned_prefix_len
+            if sampling_params is not None
+            else None
+        )
         self._output_token_ids: list[int] = []
         if self.prompt_token_ids is None:
             self._all_token_ids: list[int] = TokenBuffer([0] * self.num_prompt_tokens)
@@ -336,6 +343,13 @@ class Request:
         ):
             return prompt
         return self._all_token_ids
+
+    @property
+    def rswa_prefix_len(self) -> int:
+        """Leading tokens that R-SWA layers keep attending to and resident."""
+        if self.rswa_pinned_prefix_len is not None:
+            return self.rswa_pinned_prefix_len
+        return self.num_prompt_tokens
 
     @property
     def num_tokens(self) -> int:

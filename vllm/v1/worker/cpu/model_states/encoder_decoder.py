@@ -137,7 +137,7 @@ class EncoderDecoderModelState(ModelState):
             kv_cache_config=kv_cache_config,
             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
             model_specific_attn_metadata=enc_dec_attn_metadata,
-            rswa_prefix_lens=input_batch.prompt_lens,
+            rswa_prefix_lens=input_batch.rswa_prefix_lens,
         )
         return attn_metadata
 
