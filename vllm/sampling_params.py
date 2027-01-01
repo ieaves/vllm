@@ -451,6 +451,12 @@ class SamplingParams(
     '\\emoji \\emoji \\emoji ...'). This feature can detect such behavior
     and terminate early, saving time and tokens."""
 
+    rswa_pinned_prefix_len: int | None = None
+    """Number of leading tokens that Reference Sliding Window Attention layers
+    always attend to and keep resident. None pins the whole prompt. A streaming
+    session keeps the value of its first input chunk. Only valid for models
+    with an R-SWA window."""
+
     # Debugging / RL-specific parameters. Not intended for production serving.
     routed_experts_prompt_start: int = 0
     """When enable_return_routed_experts is active, skip the first
@@ -676,6 +682,13 @@ class SamplingParams(
 
     def _verify_args(self) -> None:
         _verify_num_sequences(self.n, "n")
+        if self.rswa_pinned_prefix_len is not None and self.rswa_pinned_prefix_len < 0:
+            raise VLLMValidationError(
+                "rswa_pinned_prefix_len must be non-negative, "
+                f"got {self.rswa_pinned_prefix_len}.",
+                parameter="rswa_pinned_prefix_len",
+                value=self.rswa_pinned_prefix_len,
+            )
         if self.extra_args:
             self._verify_extra_args()
         if not -2.0 <= self.presence_penalty <= 2.0:

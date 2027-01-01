@@ -723,7 +723,7 @@ def _make_global_decode_batch(
         input_ids=buffers.input_ids[:num_tokens],
         positions=buffers.positions[:num_tokens],
         is_padding=buffers.is_padding[:num_tokens],
-        prompt_lens=None,
+        rswa_prefix_lens=None,
     )
 
 

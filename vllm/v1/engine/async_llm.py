@@ -702,6 +702,16 @@ class AsyncLLM(EngineClient):
                     sp = input_chunk.sampling_params
                     if sp:
                         self._validate_streaming_input_sampling_params(sp)
+                        if (
+                            sp.rswa_pinned_prefix_len
+                            != sampling_params.rswa_pinned_prefix_len
+                        ):
+                            raise VLLMValidationError(
+                                "rswa_pinned_prefix_len must stay the same for "
+                                "every input chunk of a streaming session.",
+                                parameter="rswa_pinned_prefix_len",
+                                value=sp.rswa_pinned_prefix_len,
+                            )
                     else:
                         sp = sampling_params
                     # TODO(nick): Avoid re-validating reused sampling parameters

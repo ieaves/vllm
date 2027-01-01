@@ -105,7 +105,7 @@ def _make_batch(
         cu_num_logits=dev(cu),
         cu_num_logits_np=cu,
         has_structured_output_reqs=False,
-        prompt_lens=None,
+        rswa_prefix_lens=None,
     )
 
 

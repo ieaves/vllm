@@ -410,6 +410,12 @@ class CacheConfig:
     eager prefill steps on each request's trailing window only. Requires model
     runner V2."""
 
+    rswa_extra_retained_tokens: int = Field(default=0, ge=0)
+    """Tokens of Reference Sliding Window Attention KV kept resident below each
+    request's attention window, in addition to the window and the pinned
+    prefix. Set it to the deepest rewind, in tokens, a request may perform.
+    Requires a model with an R-SWA window."""
+
     kv_cache_memory_bytes: int | None = None
     """Size of KV Cache per GPU in bytes. By default, this is set to None
     and vllm can automatically infer the kv cache size based on
@@ -484,6 +490,7 @@ class CacheConfig:
             # Feature toggles not impacting compiled graph shape
             "kv_sharing_fast_prefill",
             "swa_bounded_replay",
+            "rswa_extra_retained_tokens",
             # Runtime memory allocation strategy, not graph structure.
             "enable_extensible_kv_cache",
         }

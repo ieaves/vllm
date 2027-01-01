@@ -400,9 +400,9 @@ class FlexAttentionMetadata:
     block_sparsity_hint: BlockSparsityHint | None = None
     # Shared only by encoder layers in this batch that alternate window sizes.
     encoder_masks_by_window: dict[int | None, BlockMask] | None = None
-    # Reference Sliding Window Attention (R-SWA): per-request prefix length
-    # (prompt/image tokens stay globally visible) plus a sliding window over
-    # generated tokens. Both must be set to enable.
+    # Reference Sliding Window Attention (R-SWA): per-request pinned prefix
+    # length (tokens below it stay globally visible) plus a sliding window over
+    # later tokens. Both must be set to enable.
     rswa_prefix_lens: torch.Tensor | None = None
     rswa_window: int | None = None
 
@@ -572,9 +572,9 @@ class FlexAttentionMetadata:
     def get_rswa_mask_mod(self) -> _mask_mod_signature:
         """Creates the Reference Sliding Window Attention (R-SWA) mask_mod.
 
-        R-SWA keeps the whole prefix (image + prompt tokens, i.e. logical index
-        `< prefix_len`) globally visible while generated tokens additionally
-        attend a fixed sliding window of recent tokens. This term is combined
+        R-SWA keeps the pinned prefix (logical index `< prefix_len`) globally
+        visible while later tokens are visible only within a fixed sliding
+        window of recent tokens. This term is combined
         with the base causal mask via logical AND, so it only ever *removes*
         far-away generated tokens that fall outside the window and outside the
         prefix.

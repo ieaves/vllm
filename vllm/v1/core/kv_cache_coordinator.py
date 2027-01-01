@@ -418,6 +418,7 @@ class KVCacheCoordinator(ABC):
         request_id: str,
         processed_computed_tokens: int,
         num_prompt_tokens: int | None = None,
+        rswa_prefix_len: int | None = None,
     ) -> None:
         """Remove the blocks that are no longer needed from `blocks` and replace
         the removed blocks with null_block.
@@ -426,14 +427,17 @@ class KVCacheCoordinator(ABC):
             request_id: The request ID.
             processed_computed_tokens: Computed-token prefix length covering
                 fully processed and committed tokens only (safe to free).
-            num_prompt_tokens: Optional prompt length. R-SWA managers use this to
-                free gap blocks between the prefill tail and decode window; other
-                manager types ignore it.
+            num_prompt_tokens: Optional prompt length, read by Mamba managers.
+            rswa_prefix_len: Pinned prefix length in tokens, read by R-SWA
+                managers; None keeps R-SWA blocks resident.
 
         """
         for manager in self.single_type_managers:
             manager.remove_skipped_blocks(
-                request_id, processed_computed_tokens, num_prompt_tokens
+                request_id,
+                processed_computed_tokens,
+                num_prompt_tokens,
+                rswa_prefix_len,
             )
 
     def get_blocks(self, request_id: str) -> tuple[list[KVCacheBlock], ...]:

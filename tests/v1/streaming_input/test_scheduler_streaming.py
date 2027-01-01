@@ -22,16 +22,19 @@ from vllm.multimodal.inputs import (
 )
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import (
     get_request_block_hasher,
     hash_block_tokens,
     init_none_hash,
 )
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.single_type_kv_cache_manager import RSWAManager
 from vllm.v1.engine import EngineCoreOutput, FinishReason
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheLayerConfig,
 )
 from vllm.v1.outputs import DraftTokenIds, LogprobsLists, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
@@ -70,7 +73,9 @@ class DummyRequest(Request):
         )
 
 
-def create_scheduler(max_model_len: int = 1024) -> Scheduler:
+def create_scheduler(
+    max_model_len: int = 1024, layer: KVCacheLayerConfig | None = None
+) -> Scheduler:
     vllm_config = VllmConfig(device_config=DeviceConfig("cpu"))
     vllm_config.model_config = MagicMock()
     vllm_config.model_config.skip_tokenizer_init = True
@@ -89,7 +94,8 @@ def create_scheduler(max_model_len: int = 1024) -> Scheduler:
         kv_cache_groups=[
             new_kv_cache_group(
                 ["layer"],
-                AttentionSpec(
+                layer
+                or AttentionSpec(
                     block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
                 ),
             )
@@ -856,3 +862,51 @@ def test_overflow_update_is_dropped_and_session_resumes():
     assert dropped_output.finish_reason == FinishReason.LENGTH
     assert resumed_output.new_token_ids == [13]
     assert list(session.all_token_ids)[-4:] == [40, 41, 42, 13]
+
+
+@pytest.mark.parametrize("pinned", [None, 20])
+def test_rswa_session_holds_pinned_prefix_and_window(pinned):
+    """Across streaming updates, an R-SWA session keeps its pinned prefix
+    fixed and holds only that prefix plus the window; without a pinned length
+    the whole growing prompt stays resident."""
+    block_size, window, chunk = 16, 64, 40
+    scheduler = create_scheduler(
+        layer=RSWAManager.layer_config(
+            AttentionSpec(
+                block_size=block_size,
+                num_kv_heads=1,
+                head_size=1,
+                dtype=torch.float32,
+            ),
+            rswa_window=window,
+        )
+    )
+    manager = scheduler.kv_cache_manager.coordinator.single_type_managers[0]
+    session = Request(
+        request_id="session",
+        prompt_token_ids=list(range(chunk)),
+        sampling_params=SamplingParams(
+            stop_token_ids=[STOP_TOKEN], max_tokens=16, rswa_pinned_prefix_len=pinned
+        ),
+        pooling_params=None,
+        resumable=True,
+    )
+    scheduler.add_request(session)
+    bound = cdiv(pinned or 0, block_size) + cdiv(window + chunk, block_size) + 2
+    for update in range(12):
+        output = scheduler.schedule()
+        (new_req,) = output.scheduled_new_reqs
+        assert session.rswa_prefix_len == (pinned or session.num_prompt_tokens)
+        assert new_req.rswa_prefix_len == session.rswa_prefix_len
+        live = sum(not b.is_null for b in manager.req_to_blocks["session"])
+        if pinned is None:
+            assert live == cdiv(session.num_tokens, block_size)
+        else:
+            assert live <= bound
+        scheduler.update_from_output(output, _model_output("session", [STOP_TOKEN]))
+        assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+        # Later chunks carry no pinned length; the session keeps its own.
+        scheduler.add_request(
+            DummyRequest("session", prompt_token_ids=[1000 + update] * chunk)
+        )
+    assert session.num_prompt_tokens > 10 * chunk

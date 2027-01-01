@@ -504,6 +504,15 @@ class InputProcessor:
                     parameter="routed_experts_prompt_start",
                     value=sampling_params.routed_experts_prompt_start,
                 )
+            if (
+                sampling_params.rswa_pinned_prefix_len is not None
+                and self.model_config.rswa_window is None
+            ):
+                raise VLLMValidationError(
+                    "rswa_pinned_prefix_len requires a model with an R-SWA window.",
+                    parameter="rswa_pinned_prefix_len",
+                    value=sampling_params.rswa_pinned_prefix_len,
+                )
             if self.vllm_config.aux_output_config.object_key_prefix is not None:
                 check_object_request_n(self.vllm_config, sampling_params)
             start = sampling_params.prompt_logprob_start or 0

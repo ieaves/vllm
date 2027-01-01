@@ -4086,6 +4086,7 @@ class Scheduler(SchedulerInterface):
                 0, request.num_computed_tokens - request.num_in_flight_tokens
             ),
             num_prompt_tokens=request.num_prompt_tokens,
+            rswa_prefix_len=request.rswa_prefix_len,
         )
 
         block_ids = self.kv_cache_manager.get_block_ids_for_computed_tokens(

@@ -9,6 +9,7 @@ import torch
 from tests.v1.core.utils import new_kv_cache_group
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -1116,21 +1117,100 @@ def test_rswa_remove_skipped_blocks_gap_range():
 
     prefix_len = 16
 
-    # Without num_prompt_tokens, R-SWA does not evict gap blocks.
+    # Without rswa_prefix_len, R-SWA does not evict gap blocks.
     manager.remove_skipped_blocks("test", 28)
     assert [b.block_id for b in block_table] == original_block_ids
 
     # Gap = block 4 only (tokens [16, 20) fall in the gap).
-    manager.remove_skipped_blocks("test", 28, num_prompt_tokens=prefix_len)
+    manager.remove_skipped_blocks("test", 28, rswa_prefix_len=prefix_len)
     expected = original_block_ids.copy()
     expected[4] = null_block_id
     assert [b.block_id for b in block_table] == expected
 
     # Window moves: blocks 5 and 6 also enter the gap; block 4 is already null.
-    manager.remove_skipped_blocks("test", 36, num_prompt_tokens=prefix_len)
+    manager.remove_skipped_blocks("test", 36, rswa_prefix_len=prefix_len)
     expected[5] = null_block_id
     expected[6] = null_block_id
     assert [b.block_id for b in block_table] == expected
+
+
+def _new_rswa_manager(
+    block_size: int, window: int, extra_retained_tokens: int = 0
+) -> RSWAManager:
+    layer = RSWAManager.layer_config(
+        AttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+        ),
+        rswa_window=window,
+        extra_retained_tokens=extra_retained_tokens,
+    )
+    return RSWAManager(
+        new_kv_cache_group(["layer"], layer),
+        block_pool=BlockPool(
+            num_gpu_blocks=2000, enable_caching=False, hash_block_size=block_size
+        ),
+        enable_caching=False,
+        kv_cache_group_id=0,
+        scheduler_block_size=block_size,
+    )
+
+
+@pytest.mark.parametrize("extra_retained_tokens", [0, 48])
+def test_rswa_growing_session_keeps_pinned_prefix_and_window(extra_retained_tokens):
+    """A session whose prompt grows with every update holds only its pinned
+    prefix and its trailing window (+ extra) blocks."""
+    block_size, window, pinned, chunk = 16, 64, 20, 37
+    manager = _new_rswa_manager(block_size, window, extra_retained_tokens)
+    retained = window + extra_retained_tokens
+    pinned_blocks = cdiv(pinned, block_size)
+    bound = pinned_blocks + cdiv(retained, block_size) + cdiv(chunk, block_size) + 1
+
+    processed = 100
+    manager.allocate_new_blocks("s", processed, processed)
+    pinned_ids = [b.block_id for b in manager.req_to_blocks["s"][:pinned_blocks]]
+    for _ in range(50):
+        # The whole session so far is its prompt; only `pinned` stays global.
+        manager.remove_skipped_blocks(
+            "s", processed, num_prompt_tokens=processed, rswa_prefix_len=pinned
+        )
+        manager.allocate_new_blocks("s", processed + chunk, processed + chunk)
+        blocks = manager.req_to_blocks["s"]
+
+        assert [b.block_id for b in blocks[:pinned_blocks]] == pinned_ids
+        first_retained = max(pinned, processed - retained) // block_size
+        assert all(b.is_null for b in blocks[pinned_blocks:first_retained])
+        assert not any(b.is_null for b in blocks[first_retained:])
+        assert sum(not b.is_null for b in blocks) <= bound
+        processed += chunk
+
+    assert len(manager.req_to_blocks["s"]) > 5 * bound
+
+
+def test_rswa_extra_retained_tokens_keeps_rewind_region():
+    """After a rewind of up to `extra_retained_tokens`, the window behind the
+    rewound frontier is still resident; without the extra it is freed."""
+    block_size, window, pinned, extra = 16, 64, 20, 48
+    frontier = 640
+    rewound = frontier - extra
+    resident = {}
+    for extra_retained_tokens in (0, extra):
+        manager = _new_rswa_manager(block_size, window, extra_retained_tokens)
+        manager.allocate_new_blocks("s", frontier, frontier)
+        manager.remove_skipped_blocks("s", frontier, rswa_prefix_len=pinned)
+        blocks = manager.req_to_blocks["s"]
+        needed = range((rewound - window) // block_size, cdiv(rewound, block_size))
+        resident[extra_retained_tokens] = all(not blocks[i].is_null for i in needed)
+    assert resident == {0: False, extra: True}
+
+
+def test_rswa_prefix_len_defaults_to_prompt_length():
+    prompt = list(range(40))
+    default = Request("a", prompt, SamplingParams(max_tokens=1), None)
+    pinned = Request(
+        "b", prompt, SamplingParams(max_tokens=1, rswa_pinned_prefix_len=8), None
+    )
+    assert default.rswa_prefix_len == 40
+    assert pinned.rswa_prefix_len == 8
 
 
 def test_get_num_blocks_to_allocate():

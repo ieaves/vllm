@@ -482,9 +482,9 @@ class CommonAttentionMetadata:
     batches or non-PrefixLM models. A request's ranges must not overlap."""
 
     rswa_prefix_lens: torch.Tensor | None = None
-    """(batch_size,) per-request prefix length (prompt/image token count) for
-    Reference Sliding Window Attention (R-SWA). Tokens with logical index below
-    this stay globally visible; later (generated) tokens additionally see a
+    """(batch_size,) per-request pinned prefix length (`Request.rswa_prefix_len`)
+    for Reference Sliding Window Attention (R-SWA). Tokens with logical index
+    below this stay globally visible; later tokens are visible only within a
     fixed sliding window. None disables R-SWA. The attention backend copies this
     into its own persistent buffer and reads `rswa_window` from model config."""
 

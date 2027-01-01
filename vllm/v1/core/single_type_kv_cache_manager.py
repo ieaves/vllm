@@ -846,6 +846,7 @@ class SingleTypeKVCacheManager(ABC):
         request_id: str,
         processed_computed_tokens: int,
         num_prompt_tokens: int | None = None,
+        rswa_prefix_len: int | None = None,
     ) -> None:
         """Remove and free blocks no longer needed for attention computation.
 
@@ -858,12 +859,13 @@ class SingleTypeKVCacheManager(ABC):
             request_id: The request ID.
             processed_computed_tokens: Computed-token prefix length covering
                 fully processed and committed tokens only (safe to free).
-            num_prompt_tokens: Optional prompt length for attention types (e.g.
-                R-SWA) that evict a middle gap rather than a head prefix. Ignored
-                by the default implementation.
+            num_prompt_tokens: Optional prompt length. Ignored by the default
+                implementation.
+            rswa_prefix_len: Pinned prefix length of an R-SWA request in tokens.
+                Ignored by the default implementation.
 
         """
-        del num_prompt_tokens
+        del num_prompt_tokens, rswa_prefix_len
         # Remove the blocks that will be skipped during attention computation.
         num_skipped_tokens = self.get_num_skipped_tokens(processed_computed_tokens)
         if num_skipped_tokens <= 0:
@@ -1048,51 +1050,55 @@ class FullAttentionManager(SingleTypeKVCacheManager):
 class RSWAManager(FullAttentionManager):
     """KV cache manager for Reference Sliding Window Attention (R-SWA).
 
-    When `num_prompt_tokens` is supplied to `remove_skipped_blocks`, frees
-    gap blocks between the prefill tail and the current decode window.  This
-    bounds per-request KV memory at O(prefix_len + rswa_window) instead of
-    growing linearly with decode length.
+    Keeps a request's pinned prefix and its trailing `rswa_window +
+    extra_retained_tokens` tokens resident and frees the blocks in between.
     """
 
     @dataclass(frozen=True, kw_only=True, slots=True)
     class Params(SingleTypeKVCacheManager.Params):
         rswa_window: int
+        extra_retained_tokens: int = 0
+        """Tokens below the attention window whose blocks stay resident but are
+        not attended."""
 
     def __init__(self, kv_cache_group: KVCacheGroup, **kwargs) -> None:
         super().__init__(kv_cache_group, **kwargs)
-        assert isinstance(self.manager_config.params, RSWAManager.Params)
-        self.rswa_window: int = self.manager_config.params.rswa_window
+        params = self.manager_config.params
+        assert isinstance(params, RSWAManager.Params)
+        self.rswa_window: int = params.rswa_window
+        self.extra_retained_tokens: int = params.extra_retained_tokens
 
     def remove_skipped_blocks(
         self,
         request_id: str,
         processed_computed_tokens: int,
         num_prompt_tokens: int | None = None,
+        rswa_prefix_len: int | None = None,
     ) -> None:
         """Free gap blocks that are no longer needed for attention.
 
         Gap = blocks entirely within
-            [ceil(prefix_len / block_size) * block_size,
-             max(prefix_len, processed_computed_tokens - rswa_window))
+            [ceil(rswa_prefix_len / block_size) * block_size,
+             max(rswa_prefix_len,
+                 processed_computed_tokens - rswa_window - extra_retained_tokens))
 
-        Freed blocks are replaced with null_block in req_to_blocks so the
-        block_table passed to FA4 is valid (null_block KV is all-zero;
-        rswa_mask_mod marks gap positions as non-visible so FA4 skips them).
+        Freed blocks are replaced with null_block in req_to_blocks; the
+        attention mask hides gap positions, so their content is never read.
+        Without `rswa_prefix_len` this falls back to full-attention retention.
         """
-        if num_prompt_tokens is None:
+        if rswa_prefix_len is None:
             super().remove_skipped_blocks(
                 request_id, processed_computed_tokens, num_prompt_tokens
             )
             return
 
         bs = self.block_size
-        # First block fully after the prefill boundary.
-        first_gap_block = cdiv(num_prompt_tokens, bs)
-        # Decode window start position; blocks before this are evictable.
-        window_start = max(
-            num_prompt_tokens, processed_computed_tokens - self.rswa_window
+        first_gap_block = cdiv(rswa_prefix_len, bs)
+        retained_start = max(
+            rswa_prefix_len,
+            processed_computed_tokens - self.rswa_window - self.extra_retained_tokens,
         )
-        last_gap_block = window_start // bs  # exclusive upper bound
+        last_gap_block = retained_start // bs  # exclusive upper bound
         self._remove_blocks_in_range(request_id, first_gap_block, last_gap_block)
 
 
@@ -1773,6 +1779,7 @@ class CircularBufferManager(SingleTypeKVCacheManager):
         request_id: str,
         processed_computed_tokens: int,
         num_prompt_tokens: int | None = None,
+        rswa_prefix_len: int | None = None,
     ) -> None:
         return
 
@@ -2269,6 +2276,7 @@ class MambaManager(SingleTypeKVCacheManager):
         request_id: str,
         processed_computed_tokens: int,
         num_prompt_tokens: int | None = None,
+        rswa_prefix_len: int | None = None,
     ) -> None:
         if self.keep_decode_resume_state and num_prompt_tokens is not None:
             resume_idx = self._decode_resume_block_idx(
@@ -2284,7 +2292,7 @@ class MambaManager(SingleTypeKVCacheManager):
                 # retires the previous one and the states in between.
                 self._decode_resume_blocks[request_id] = resume_idx
         super().remove_skipped_blocks(
-            request_id, processed_computed_tokens, num_prompt_tokens
+            request_id, processed_computed_tokens, num_prompt_tokens, rswa_prefix_len
         )
         if self.prefix_caching:
             # `last_state_block_idx` refers to the block index allocated two steps ago.

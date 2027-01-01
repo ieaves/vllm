@@ -624,6 +624,7 @@ class KVCacheManager:
             request.request_id,
             max(0, total_computed_tokens - request.num_in_flight_tokens),
             num_prompt_tokens=request.num_prompt_tokens,
+            rswa_prefix_len=request.rswa_prefix_len,
         )
 
         num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
@@ -725,6 +726,7 @@ class KVCacheManager:
         request_id: str,
         processed_computed_tokens: int,
         num_prompt_tokens: int | None = None,
+        rswa_prefix_len: int | None = None,
     ) -> None:
         """Remove the blocks that are no longer needed from `blocks` and replace
         the removed blocks with null_block.
@@ -733,11 +735,13 @@ class KVCacheManager:
             request_id: The request ID.
             processed_computed_tokens: Computed-token prefix length covering
                 fully processed and committed tokens only (safe to free).
-            num_prompt_tokens: Optional prompt length for R-SWA gap eviction.
+            num_prompt_tokens: Optional prompt length, read by Mamba managers.
+            rswa_prefix_len: Pinned prefix length in tokens, read by R-SWA
+                managers; None keeps R-SWA blocks resident.
 
         """
         self.coordinator.remove_skipped_blocks(
-            request_id, processed_computed_tokens, num_prompt_tokens
+            request_id, processed_computed_tokens, num_prompt_tokens, rswa_prefix_len
         )
 
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:

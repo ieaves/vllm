@@ -1371,12 +1371,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
             prompt_len = new_req_data.prompt_len
             sampling_params = new_req_data.sampling_params
+            rswa_prefix_len = new_req_data.rswa_prefix_len
+            if self.model_config.rswa_window is not None:
+                assert rswa_prefix_len is not None, (
+                    f"Request {req_id} has no rswa_prefix_len for an R-SWA model."
+                )
             self.req_states.add_request(
                 req_id=req_id,
                 prompt_len=prompt_len,
                 all_token_ids=new_req_data.prefill_token_ids,
                 num_computed_tokens=new_req_data.num_computed_tokens,
                 max_tokens=sampling_params.max_tokens if sampling_params else 1,  # type: ignore[arg-type]
+                rswa_prefix_len=rswa_prefix_len or 0,
             )
             req_index = self.req_states.req_id_to_index[req_id]
             if self.adaptive_verification is not None:
@@ -1695,10 +1701,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         seq_lens_cpu_upper_bound = torch.from_numpy(seq_lens_cpu_upper_bound_np)
 
-        prompt_lens = None
+        rswa_prefix_lens = None
         if self.model_config.rswa_window is not None:
-            # prompt_lens is only used in R-SWA case.
-            prompt_lens = self.req_states.prompt_len.gpu[idx_mapping]
+            rswa_prefix_lens = self.req_states.rswa_prefix_len.gpu[idx_mapping]
 
         input_batch = InputBatch(
             req_ids=req_ids,
@@ -1734,7 +1739,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             cu_num_logits=cu_num_logits,
             cu_num_logits_np=cu_num_logits_np,
             has_structured_output_reqs=scheduler_output.has_structured_output_requests,
-            prompt_lens=prompt_lens,
+            rswa_prefix_lens=rswa_prefix_lens,
             fast_prefill=fast_prefill,
             max_query_len=(
                 int(num_scheduled_tokens_upper_bound.max())

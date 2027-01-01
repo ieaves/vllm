@@ -1841,6 +1841,14 @@ class VllmConfig:
         self._resolve_and_verify_engram_config()
 
         self._check_supports_watermarking()
+        if (
+            self.cache_config.rswa_extra_retained_tokens
+            and self.model_config is not None
+            and self.model_config.rswa_window is None
+        ):
+            raise ValueError(
+                "rswa_extra_retained_tokens requires a model with an R-SWA window."
+            )
         # Models may have supplied their own DCP defaults above; anything still
         # unset falls back to the stock ones.
         self.parallel_config.set_dcp_defaults()

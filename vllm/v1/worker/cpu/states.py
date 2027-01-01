@@ -49,6 +49,10 @@ class CPURequestState:
             self.max_num_reqs, dtype=torch.int32, device=device
         )
         self.prefill_len_np = self.prefill_len.numpy()
+        # R-SWA pinned prefix length; read only by models with an R-SWA window.
+        self.rswa_prefix_len = torch.zeros(
+            self.max_num_reqs, dtype=torch.int32, device=device
+        )
         # total_len = prompt_len + output_len. It grows as the request progresses.
         self.total_len = torch.zeros(
             self.max_num_reqs, dtype=torch.int32, device=device
@@ -85,6 +89,7 @@ class CPURequestState:
         all_token_ids: list[int],
         num_computed_tokens: int,
         max_tokens: int,
+        rswa_prefix_len: int = 0,
     ) -> None:
         assert len(self.free_indices) > 0, "No free indices"
         req_idx = self.free_indices.pop()
@@ -93,6 +98,7 @@ class CPURequestState:
 
         self.max_seq_len[req_idx] = prompt_len + max_tokens
         self.prompt_len_np[req_idx] = prompt_len
+        self.rswa_prefix_len[req_idx] = rswa_prefix_len
         prefill_len = len(all_token_ids)
         assert prefill_len >= prompt_len, (
             f"prefill_len {prefill_len} < prompt_len {prompt_len}"

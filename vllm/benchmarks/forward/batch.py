@@ -137,6 +137,7 @@ def build_batch(
                 num_computed_tokens=computed,
                 lora_request=None,
                 replay_start=computed if replay else 0,
+                rswa_prefix_len=len(prompt),
             )
         )
         output.num_scheduled_tokens[req_id] = req.query_len + replay

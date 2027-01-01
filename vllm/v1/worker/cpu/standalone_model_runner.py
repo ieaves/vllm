@@ -649,12 +649,18 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
 
             prompt_len = new_req_data.prompt_len
             sampling_params = new_req_data.sampling_params
+            rswa_prefix_len = new_req_data.rswa_prefix_len
+            if self.model_config.rswa_window is not None:
+                assert rswa_prefix_len is not None, (
+                    f"Request {req_id} has no rswa_prefix_len for an R-SWA model."
+                )
             self.req_states.add_request(
                 req_id=req_id,
                 prompt_len=prompt_len,
                 all_token_ids=new_req_data.prefill_token_ids,
                 num_computed_tokens=new_req_data.num_computed_tokens,
                 max_tokens=sampling_params.max_tokens if sampling_params else 1,  # type: ignore[arg-type]
+                rswa_prefix_len=rswa_prefix_len or 0,
             )
             req_index = self.req_states.req_id_to_index[req_id]
 
@@ -857,9 +863,9 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
             )
 
         num_computed_tokens_np = self.req_states.num_computed_tokens_np[idx_mapping_np]
-        prompt_lens = None
+        rswa_prefix_lens = None
         if self.model_config.rswa_window is not None:
-            prompt_lens = self.req_states.prompt_len[idx_mapping]
+            rswa_prefix_lens = self.req_states.rswa_prefix_len[idx_mapping]
 
         return InputBatch(
             req_ids=req_ids,
@@ -895,7 +901,7 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
             has_structured_output_reqs=(
                 scheduler_output.has_structured_output_requests
             ),
-            prompt_lens=prompt_lens,
+            rswa_prefix_lens=rswa_prefix_lens,
             fast_prefill=fast_prefill,
             mamba_prefill_checkpoints=align_mamba_prefill_checkpoints(
                 scheduler_output.mamba_prefill_checkpoints, req_ids
