@@ -950,11 +950,13 @@ class KVCacheManager:
             default=0,
         )
 
-    def can_resume_at(self, request_id: str, num_computed_tokens: int) -> bool:
+    def can_resume_at(self, request: Request, num_computed_tokens: int) -> bool:
         """Whether every group's blocks hold what a step starting at
         `num_computed_tokens` reads."""
         return all(
-            mgr.can_resume_at(request_id, num_computed_tokens)
+            mgr.can_resume_at(
+                request.request_id, num_computed_tokens, request.rswa_prefix_len
+            )
             for mgr in self.coordinator.single_type_managers
         )
 

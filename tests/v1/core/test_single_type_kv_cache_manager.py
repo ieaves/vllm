@@ -1200,6 +1200,11 @@ def test_rswa_extra_retained_tokens_keeps_rewind_region():
         blocks = manager.req_to_blocks["s"]
         needed = range((rewound - window) // block_size, cdiv(rewound, block_size))
         resident[extra_retained_tokens] = all(not blocks[i].is_null for i in needed)
+        assert manager.can_resume_at("s", rewound, pinned) == (
+            extra_retained_tokens == extra
+        )
+        assert manager.can_resume_at("s", frontier, pinned)
+        assert not manager.can_resume_at("s", rewound)
     assert resident == {0: False, extra: True}
 
 

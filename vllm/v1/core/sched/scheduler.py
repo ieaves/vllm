@@ -2262,7 +2262,7 @@ class Scheduler(SchedulerInterface):
         position = checkpoint.position
         request_id = session.request_id
         if checkpoint.resident and self.kv_cache_manager.can_resume_at(
-            request_id, position
+            session, position
         ):
             if not self.kv_cache_manager.queue_state_copy(request_id, slot, None):
                 return False

@@ -568,15 +568,32 @@ class SingleTypeKVCacheManager(ABC):
         self.new_block_ids = []
         return ids
 
-    def can_resume_at(self, request_id: str, num_computed_tokens: int) -> bool:
+    def can_resume_at(
+        self,
+        request_id: str,
+        num_computed_tokens: int,
+        rswa_prefix_len: int | None = None,
+    ) -> bool:
         """Whether the request's blocks hold every token a step starting at
-        `num_computed_tokens` reads."""
+        `num_computed_tokens` reads.
+
+        Args:
+            request_id: The request ID.
+            num_computed_tokens: Position the next step starts at.
+            rswa_prefix_len: The request's R-SWA pinned prefix length; read
+                only by R-SWA groups.
+
+        """
         reach = self.sliding_window_reach(self.manager_config)
         start = max(0, num_computed_tokens - reach) if reach else 0
+        return self._holds_tokens(request_id, start, num_computed_tokens)
+
+    def _holds_tokens(self, request_id: str, start: int, end: int) -> bool:
+        """Whether no block covering tokens `[start, end)` is missing or null."""
         blocks = self.req_to_blocks.get(request_id, [])
-        end = cdiv(num_computed_tokens, self.block_size)
-        return len(blocks) >= end and not any(
-            block.is_null for block in blocks[start // self.block_size : end]
+        end_block = cdiv(end, self.block_size)
+        return len(blocks) >= end_block and not any(
+            block.is_null for block in blocks[start // self.block_size : end_block]
         )
 
     def take_pending_cow_copies(
@@ -1100,6 +1117,20 @@ class RSWAManager(FullAttentionManager):
         )
         last_gap_block = retained_start // bs  # exclusive upper bound
         self._remove_blocks_in_range(request_id, first_gap_block, last_gap_block)
+
+    def can_resume_at(
+        self,
+        request_id: str,
+        num_computed_tokens: int,
+        rswa_prefix_len: int | None = None,
+    ) -> bool:
+        if rswa_prefix_len is None:
+            return super().can_resume_at(request_id, num_computed_tokens)
+        pinned = min(rswa_prefix_len, num_computed_tokens)
+        window_start = max(pinned, num_computed_tokens - self.rswa_window)
+        return self._holds_tokens(request_id, 0, pinned) and self._holds_tokens(
+            request_id, window_start, num_computed_tokens
+        )
 
 
 class SlidingWindowManager(SingleTypeKVCacheManager):
