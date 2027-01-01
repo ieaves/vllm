@@ -407,9 +407,14 @@ class InputProcessor:
         resumable: bool = False,
         session_id: str | None = None,
         kv_hints: KvHintsEnvelope | None = None,
+        rewind_to_checkpoint: int | None = None,
+        checkpoint_after: int | None = None,
     ) -> EngineCoreRequest:
         watermarking = self._validate_params(params, supported_tasks)
         self._validate_lora(lora_request)
+        self._validate_state_checkpoints(
+            resumable, rewind_to_checkpoint, checkpoint_after
+        )
 
         parallel_config = self.vllm_config.parallel_config
         dp_size = parallel_config.data_parallel_size
@@ -609,7 +614,32 @@ class InputProcessor:
             resumable=resumable,
             session_id=session_id,
             kv_hints=kv_hints,
+            rewind_to_checkpoint=rewind_to_checkpoint,
+            checkpoint_after=checkpoint_after,
         )
+
+    def _validate_state_checkpoints(
+        self,
+        resumable: bool,
+        rewind_to_checkpoint: int | None,
+        checkpoint_after: int | None,
+    ) -> None:
+        num_slots = self.vllm_config.cache_config.num_state_checkpoints
+        for name, slot in (
+            ("rewind_to_checkpoint", rewind_to_checkpoint),
+            ("checkpoint_after", checkpoint_after),
+        ):
+            if slot is None:
+                continue
+            if not resumable:
+                raise VLLMValidationError(
+                    f"{name} is only valid for streaming-input requests"
+                )
+            if not 0 <= slot < num_slots:
+                raise VLLMValidationError(
+                    f"{name}={slot} is outside the {num_slots} state checkpoint "
+                    "slots set by --num-state-checkpoints"
+                )
 
     def _validate_prompt_len(
         self,

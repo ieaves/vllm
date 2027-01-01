@@ -934,6 +934,53 @@ class KVCacheManager:
                 blocks = mgr.req_to_blocks[request_id]
                 mgr.new_block_ids.extend(blk.block_id for blk in blocks[start_idx:])
 
+    @property
+    def num_state_checkpoints(self) -> int:
+        """State checkpoint slots each request holds; 0 when none are configured."""
+        return max(
+            (
+                mgr.num_state_checkpoint_blocks
+                for mgr in self.coordinator.single_type_managers
+                if isinstance(mgr, MambaManager)
+            ),
+            default=0,
+        )
+
+    def can_resume_at(self, request_id: str, num_computed_tokens: int) -> bool:
+        """Whether every group's blocks hold what a step starting at
+        `num_computed_tokens` reads."""
+        return all(
+            mgr.can_resume_at(request_id, num_computed_tokens)
+            for mgr in self.coordinator.single_type_managers
+        )
+
+    def queue_state_copy(
+        self, request_id: str, src_slot: int | None, dst_slot: int | None
+    ) -> bool:
+        """Queue a copy between the request's running state and a checkpoint slot
+        in every recurrent-state group.
+
+        Args:
+            request_id: A request holding its running state blocks.
+            src_slot: Checkpoint slot to read; None reads the running state.
+            dst_slot: Checkpoint slot to write; None writes the running state.
+
+        Returns:
+            False, queueing nothing, when the copy must wait for this step's
+            pending copies to be taken.
+
+        """
+        managers = [
+            mgr
+            for mgr in self.coordinator.single_type_managers
+            if isinstance(mgr, MambaManager) and mgr.num_state_checkpoint_blocks
+        ]
+        queued = {
+            mgr.queue_state_copy(request_id, src_slot, dst_slot) for mgr in managers
+        }
+        assert len(queued) == 1, "state checkpoint groups diverged"
+        return queued.pop()
+
     def take_kv_cache_block_copies(
         self,
     ) -> tuple[list[KVCacheBlockCopy], list[KVCacheBlock]]:

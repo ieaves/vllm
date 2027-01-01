@@ -568,6 +568,17 @@ class SingleTypeKVCacheManager(ABC):
         self.new_block_ids = []
         return ids
 
+    def can_resume_at(self, request_id: str, num_computed_tokens: int) -> bool:
+        """Whether the request's blocks hold every token a step starting at
+        `num_computed_tokens` reads."""
+        reach = self.sliding_window_reach(self.manager_config)
+        start = max(0, num_computed_tokens - reach) if reach else 0
+        blocks = self.req_to_blocks.get(request_id, [])
+        end = cdiv(num_computed_tokens, self.block_size)
+        return len(blocks) >= end and not any(
+            block.is_null for block in blocks[start // self.block_size : end]
+        )
+
     def take_pending_cow_copies(
         self,
     ) -> list[tuple[KVCacheBlock, KVCacheBlock]]:
@@ -1962,6 +1973,7 @@ class MambaManager(SingleTypeKVCacheManager):
         num_prefill_checkpoint_blocks: int = 0
         prefill_checkpoint_alignment: int | None = None
         prefill_chunk_alignment: int = 1
+        num_state_checkpoint_blocks: int = 0
 
     block_table_token_alignment: ClassVar[int | None] = None
 
@@ -2007,7 +2019,7 @@ class MambaManager(SingleTypeKVCacheManager):
                 + params.num_speculative_blocks
                 + params.num_prefill_checkpoint_blocks
             )
-        return 1 + params.num_speculative_blocks
+        return 1 + params.num_speculative_blocks + params.num_state_checkpoint_blocks
 
     @classmethod
     def max_num_blocks_per_req(
@@ -2029,9 +2041,8 @@ class MambaManager(SingleTypeKVCacheManager):
             # remove_skipped_blocks), so the row length must cover max_len
             # rather than max_allocated_blocks_per_request.
             return cdiv(max_len, block_size) + params.num_speculative_blocks
-        return cls.max_allocated_blocks_per_request(
-            config, block_size, dcp_sharded, vllm_config
-        )
+        # State checkpoint blocks stay out of the block table.
+        return 1 + params.num_speculative_blocks
 
     def __init__(
         self, kv_cache_group: KVCacheGroup, block_pool: BlockPool, **kwargs
@@ -2044,6 +2055,16 @@ class MambaManager(SingleTypeKVCacheManager):
         )
         self.prefix_caching = params.enable_prefix_caching
         self.num_speculative_blocks: int = params.num_speculative_blocks
+        assert not (
+            params.num_state_checkpoint_blocks
+            and (self.prefix_caching or self.num_speculative_blocks)
+        ), "State checkpoints require prefix caching and speculative blocks off"
+        self.num_state_checkpoint_blocks = params.num_state_checkpoint_blocks
+        # Per request, the blocks holding its saved states, indexed by slot.
+        self._state_checkpoint_blocks: dict[str, list[KVCacheBlock]] = {}
+        # Copies between a request's running and checkpoint blocks, composed so
+        # no block is both a source and a destination.
+        self._pending_state_copies: list[tuple[KVCacheBlock, KVCacheBlock]] = []
         self.prefill_checkpoint_alignment = params.prefill_checkpoint_alignment
         self.has_prefill_checkpoint_blocks = (
             self.enable_caching and params.num_prefill_checkpoint_blocks > 0
@@ -2373,7 +2394,12 @@ class MambaManager(SingleTypeKVCacheManager):
             # speculative decoding (MTP/EAGLE) with linear attention.
             if self.num_speculative_blocks > 0:
                 num_tokens += self.group_block_size * self.num_speculative_blocks
-            return super().get_num_blocks_to_allocate(
+            num_checkpoint_blocks = (
+                self.num_state_checkpoint_blocks
+                if request_id not in self._state_checkpoint_blocks
+                else 0
+            )
+            return num_checkpoint_blocks + super().get_num_blocks_to_allocate(
                 request_id,
                 num_tokens,
                 new_computed_blocks,
@@ -2450,6 +2476,13 @@ class MambaManager(SingleTypeKVCacheManager):
             # speculative decoding (MTP/EAGLE) with linear attention.
             if self.num_speculative_blocks > 0:
                 num_tokens += self.block_size * self.num_speculative_blocks
+            if (
+                self.num_state_checkpoint_blocks
+                and request_id not in self._state_checkpoint_blocks
+            ):
+                self._state_checkpoint_blocks[request_id] = (
+                    self.block_pool.get_new_blocks(self.num_state_checkpoint_blocks)
+                )
             return super().allocate_new_blocks(
                 request_id, num_tokens, num_tokens_main_model
             )
@@ -2692,7 +2725,51 @@ class MambaManager(SingleTypeKVCacheManager):
             ) is not None:
                 self.block_pool._maybe_evict_cached_block(pending_ckpt[1])
                 self.block_pool.free_blocks([pending_ckpt[1]])
-        return super().pop_blocks_for_free(request_id)
+        return super().pop_blocks_for_free(
+            request_id
+        ) + self._state_checkpoint_blocks.pop(request_id, [])
+
+    def queue_state_copy(
+        self, request_id: str, src_slot: int | None, dst_slot: int | None
+    ) -> bool:
+        """Queue a copy of one of the request's states into another.
+
+        Copies compose in queue order: a copy reads what the pending copies
+        will have written. Both endpoints stay retained until the copy runs.
+
+        Args:
+            request_id: A request holding its running state block.
+            src_slot: Checkpoint slot to read; None reads the running state.
+            dst_slot: Checkpoint slot to write; None writes the running state.
+
+        Returns:
+            False, queueing nothing, when the copy would overwrite a block a
+            pending copy still reads; the caller retries after this step's
+            copies are taken.
+
+        """
+        checkpoints = self._state_checkpoint_blocks[request_id]
+        running = self.req_to_blocks[request_id][0]
+        src = running if src_slot is None else checkpoints[src_slot]
+        dst = running if dst_slot is None else checkpoints[dst_slot]
+        pending = self._pending_state_copies
+        src = next((s for s, d in pending if d is src), src)
+        if src is dst:
+            return True
+        if any(s is dst for s, _ in pending):
+            return False
+        for copy in [c for c in pending if c[1] is dst]:
+            pending.remove(copy)
+            self.block_pool.free_blocks(copy)
+        src.ref_cnt += 1
+        dst.ref_cnt += 1
+        pending.append((src, dst))
+        return True
+
+    def take_pending_cow_copies(self) -> list[tuple[KVCacheBlock, KVCacheBlock]]:
+        copies = super().take_pending_cow_copies() + self._pending_state_copies
+        self._pending_state_copies = []
+        return copies
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
         """Get the number of tokens whose mamba state are not needed anymore. Mamba only

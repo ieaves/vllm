@@ -34,6 +34,17 @@ if TYPE_CHECKING:
 
 
 @dataclass(slots=True)
+class StateCheckpoint:
+    """A streaming session's saved recurrent state."""
+
+    position: int
+    """Number of leading tokens the saved state covers."""
+    resident: bool = True
+    """Whether the checkpoint block still holds the state; False once the
+    session's blocks were freed, e.g. by preemption."""
+
+
+@dataclass(slots=True)
 class StreamingUpdate:
     """Lightweight data for streaming session continuation.
 
@@ -46,6 +57,8 @@ class StreamingUpdate:
     max_tokens: int
     arrival_time: float
     sampling_params: SamplingParams | None
+    rewind_to_checkpoint: int | None = None
+    checkpoint_after: int | None = None
 
     @classmethod
     def from_request(cls, request: "Request") -> "StreamingUpdate | None":
@@ -57,6 +70,8 @@ class StreamingUpdate:
             max_tokens=request.max_tokens,
             arrival_time=request.arrival_time,
             sampling_params=request.sampling_params,
+            rewind_to_checkpoint=request.rewind_to_checkpoint,
+            checkpoint_after=request.checkpoint_after,
         )
 
 
@@ -84,6 +99,8 @@ class Request:
         abort_immediately: bool = False,
         kv_hints: KvHintsEnvelope | None = None,
         block_hashes: list["BlockHash"] | None = None,
+        rewind_to_checkpoint: int | None = None,
+        checkpoint_after: int | None = None,
     ) -> None:
         self.request_id = request_id
         self.client_index = client_index
@@ -256,6 +273,12 @@ class Request:
         self.resumable = resumable
         # None entry in the queue means finished.
         self.streaming_queue: deque[StreamingUpdate | None] | None = None
+        # State checkpoint slot to restore before this input chunk is appended.
+        self.rewind_to_checkpoint = rewind_to_checkpoint
+        # State checkpoint slot to save into when this input chunk's run parks.
+        self.checkpoint_after = checkpoint_after
+        # Saved recurrent-state checkpoints by slot.
+        self.state_checkpoints: dict[int, StateCheckpoint] = {}
 
         # If True, request should be aborted immediately after being added to
         # the scheduler so the connector's request_finished hook runs.
@@ -290,6 +313,8 @@ class Request:
             reasoning_parser_kwargs=request.reasoning_parser_kwargs,
             abort_immediately=request.abort_immediately,
             block_hashes=block_hashes,
+            rewind_to_checkpoint=request.rewind_to_checkpoint,
+            checkpoint_after=request.checkpoint_after,
         )
 
     def append_output_token_ids(

@@ -42,6 +42,12 @@ class StreamingInput:
 
     prompt: PromptType | EngineInput
     sampling_params: SamplingParams | None = None
+    rewind_to_checkpoint: int | None = None
+    """State checkpoint slot to restore, discarding every token after the
+    slot's saved position, before this input is appended."""
+    checkpoint_after: int | None = None
+    """State checkpoint slot to save the session into when this input's
+    generation stops."""
 
 
 class EngineClient(ABC):

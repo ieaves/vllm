@@ -273,6 +273,12 @@ class EngineCoreRequest(
     # PrefixHashConfig, including any extra keys (LoRA, multimodal, cache salt).
     block_hashes: list[bytes] | None = None
 
+    # Streaming-input sessions only: the state checkpoint slot to restore
+    # before this input chunk is appended, and the slot to save into when the
+    # chunk's run parks.
+    rewind_to_checkpoint: int | None = None
+    checkpoint_after: int | None = None
+
     @property
     def params(self) -> SamplingParams | PoolingParams:
         """Return the processed params (sampling or pooling)."""

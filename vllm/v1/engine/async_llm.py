@@ -694,6 +694,11 @@ class AsyncLLM(EngineClient):
                         internal_req_id
                     ):
                         break
+                    if not any_added and input_chunk.rewind_to_checkpoint is not None:
+                        raise VLLMValidationError(
+                            "The first input of a session has no state "
+                            "checkpoint to rewind to"
+                        )
                     sp = input_chunk.sampling_params
                     if sp:
                         self._validate_streaming_input_sampling_params(sp)
@@ -705,6 +710,8 @@ class AsyncLLM(EngineClient):
                         prompt=input_chunk.prompt,
                         params=sp,
                         resumable=True,
+                        rewind_to_checkpoint=input_chunk.rewind_to_checkpoint,
+                        checkpoint_after=input_chunk.checkpoint_after,
                         **inputs,  # type: ignore[arg-type]
                     )
                     req.external_req_id = request_id

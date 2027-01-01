@@ -92,7 +92,12 @@ from vllm.v1.metrics.stats import (
     SchedulerStats,
 )
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
-from vllm.v1.request import Request, RequestStatus, StreamingUpdate
+from vllm.v1.request import (
+    Request,
+    RequestStatus,
+    StateCheckpoint,
+    StreamingUpdate,
+)
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.structured_output import StructuredOutputManager
@@ -289,6 +294,9 @@ class Scheduler(SchedulerInterface):
         self.num_waiting_for_streaming_input: int = 0
         # Sessions whose streaming update was dropped for exceeding max_model_len.
         self.dropped_streaming_updates: list[Request] = []
+        # Parked sessions whose next update restores a state checkpoint that
+        # must wait until this step's pending state copies are taken.
+        self._deferred_session_updates: list[Request] = []
 
         # KV Connector: requests in process of async KV loading or recving
         self.finished_recving_kv_req_ids: set[str] = set()
@@ -1941,6 +1949,8 @@ class Scheduler(SchedulerInterface):
             self._free_cow_retained_blocks(
                 step_retained_blocks, self.sched_step_seq + 1
             )
+        if self._deferred_session_updates:
+            self._apply_deferred_session_updates()
         pending_kv_cache_block_copies = kv_cache_block_copies or None
         pending_mamba_prefill_checkpoints = mamba_prefill_checkpoints or None
 
@@ -2084,6 +2094,8 @@ class Scheduler(SchedulerInterface):
         request.num_stale_output_tokens = request.num_in_flight_tokens
         request.num_output_placeholders = 0
         request.num_output_placeholder_steps = 0
+        for checkpoint in request.state_checkpoints.values():
+            checkpoint.resident = False
         request.num_preemptions += 1
         if self.collect_stats:
             self._num_preempted_reqs += 1
@@ -2137,10 +2149,24 @@ class Scheduler(SchedulerInterface):
     ) -> bool:
         """Updates the waiting session with the next streaming update.
 
-        Discards the last sampled output token from the prior input chunk.
-        Returns False if the update was dropped for exceeding max_model_len.
+        Discards the last sampled output token from the prior input chunk, or,
+        when the update rewinds to a state checkpoint, every token after the
+        checkpoint's position. Returns False if the update was dropped for
+        exceeding max_model_len or naming a checkpoint that was never saved.
         """
-        new_num_tokens = session.num_tokens - 1 + len(update.prompt_token_ids or ())
+        rewind = update.rewind_to_checkpoint
+        checkpoint = None if rewind is None else session.state_checkpoints.get(rewind)
+        if rewind is not None and checkpoint is None:
+            logger.warning(
+                "Dropping streaming update for request %s: state checkpoint "
+                "%d was never saved.",
+                session.request_id,
+                rewind,
+            )
+            self.dropped_streaming_updates.append(session)
+            return False
+        keep_end = session.num_tokens - 1 if checkpoint is None else checkpoint.position
+        new_num_tokens = keep_end + len(update.prompt_token_ids or ())
         if new_num_tokens + self.num_sampled_tokens_per_step > self.max_model_len:
             logger.warning(
                 "Dropping streaming update for request %s: session would "
@@ -2150,21 +2176,37 @@ class Scheduler(SchedulerInterface):
             )
             self.dropped_streaming_updates.append(session)
             return False
+        if rewind is not None and not self._rewind_session_state(session, rewind):
+            self._defer_session_update(session, update)
+            return True
 
-        # Keep all output tokens but the final sampled one.
-        keep_end = session.num_tokens - 1
+        # Keep all output tokens but the final sampled one, or the tokens the
+        # restored checkpoint covers.
         assert keep_end >= session.num_computed_tokens
         del session._all_token_ids[keep_end:]
         del session.block_hashes[keep_end // self.hash_block_size :]
         session._output_token_ids.clear()
         assert session.prompt_token_ids is not None
-        # Extend prompt with kept output tokens.
-        extend_from_slice(
-            session.prompt_token_ids,
-            session._all_token_ids,
-            session.num_prompt_tokens,
-            keep_end,
-        )
+        if keep_end < session.num_prompt_tokens:
+            del session.prompt_token_ids[keep_end:]
+            if session.mm_features:
+                assert all(
+                    f.mm_position.offset + f.mm_position.length <= keep_end
+                    or f.mm_position.offset >= keep_end
+                    for f in session.mm_features
+                ), "a state checkpoint splits a multimodal input"
+                session.mm_features[:] = [
+                    f for f in session.mm_features if f.mm_position.offset < keep_end
+                ]
+        else:
+            # Extend prompt with kept output tokens.
+            extend_from_slice(
+                session.prompt_token_ids,
+                session._all_token_ids,
+                session.num_prompt_tokens,
+                keep_end,
+            )
+        session.checkpoint_after = update.checkpoint_after
 
         if update.mm_features:
             base = session.num_tokens
@@ -2191,6 +2233,89 @@ class Scheduler(SchedulerInterface):
         if self.collect_stats:
             session.record_event(EngineCoreEventType.QUEUED)
         return True
+
+    def _save_state_checkpoint(self, session: Request, slot: int) -> None:
+        """Queue saving a stopped session's recurrent state into a checkpoint slot.
+
+        The session must have no unmaterialized output: its state covers exactly
+        its `num_computed_tokens` tokens.
+        """
+        assert session.num_output_placeholders == 0
+        queued = self.kv_cache_manager.queue_state_copy(session.request_id, None, slot)
+        assert queued, "a stopped session has no pending state restore"
+        session.state_checkpoints[slot] = StateCheckpoint(session.num_computed_tokens)
+
+    def _rewind_session_state(self, session: Request, slot: int) -> bool:
+        """Set a stopped session's state back to a checkpoint's position.
+
+        Restores the checkpoint by a queued block copy when the checkpoint and
+        every KV block the next step reads are still resident; otherwise frees
+        the session's blocks so it recomputes from its first token. Drops the
+        checkpoints past the position. Token history is left to the caller.
+
+        Returns:
+            False, changing nothing, when the restore must wait for this step's
+            pending state copies to be taken.
+
+        """
+        checkpoint = session.state_checkpoints[slot]
+        position = checkpoint.position
+        request_id = session.request_id
+        if checkpoint.resident and self.kv_cache_manager.can_resume_at(
+            request_id, position
+        ):
+            if not self.kv_cache_manager.queue_state_copy(request_id, slot, None):
+                return False
+            session.num_computed_tokens = position
+        else:
+            logger.warning(
+                "Request %s recomputes %d tokens: the state or KV for its "
+                "rewind to checkpoint %d is no longer resident.",
+                request_id,
+                position,
+                slot,
+            )
+            self._release_session_state(session)
+        session.state_checkpoints = {
+            s: c for s, c in session.state_checkpoints.items() if c.position <= position
+        }
+        return True
+
+    def _release_session_state(self, session: Request) -> None:
+        """Free a stopped session's blocks and worker state so it recomputes from
+        its first token, as after preemption."""
+        self._free_request_blocks(session)
+        self.encoder_cache_manager.free(session)
+        session.num_computed_tokens = 0
+        for checkpoint in session.state_checkpoints.values():
+            checkpoint.resident = False
+        self.reset_preempted_req_ids.add(session.request_id)
+
+    def _defer_session_update(self, session: Request, update: StreamingUpdate) -> None:
+        """Park a session until this step's pending state copies are taken, then
+        apply its update."""
+        assert session.streaming_queue is not None
+        session.streaming_queue.appendleft(update)
+        if session.status != RequestStatus.WAITING_FOR_STREAMING_REQ:
+            session.status = RequestStatus.WAITING_FOR_STREAMING_REQ
+            self.num_waiting_for_streaming_input += 1
+        self._deferred_session_updates.append(session)
+
+    def _apply_deferred_session_updates(self) -> None:
+        """Apply the updates deferred behind state copies taken this step."""
+        deferred, self._deferred_session_updates = self._deferred_session_updates, []
+        for session in deferred:
+            if self.requests.get(session.request_id) is not session:
+                continue
+            while session.streaming_queue:
+                update = session.streaming_queue.popleft()
+                if update is None:
+                    self.finish_requests(
+                        session.request_id, RequestStatus.FINISHED_ABORTED
+                    )
+                    break
+                if self._update_request_as_session(session, update):
+                    break
 
     def _emit_dropped_streaming_updates(
         self, outputs: dict[int, list[EngineCoreOutput]]
@@ -3263,6 +3388,9 @@ class Scheduler(SchedulerInterface):
         request.num_stale_output_tokens = request.num_in_flight_tokens
         request.num_output_placeholders = 0
         request.num_output_placeholder_steps = 0
+        if request.checkpoint_after is not None:
+            self._save_state_checkpoint(request, request.checkpoint_after)
+            request.checkpoint_after = None
 
         while request.streaming_queue:
             update = request.streaming_queue.popleft()
@@ -3750,6 +3878,7 @@ class Scheduler(SchedulerInterface):
             self.has_unfinished_requests()
             or self.has_finished_requests()
             or bool(self.dropped_streaming_updates)
+            or bool(self._deferred_session_updates)
             or (self.connector is not None and self.connector.has_pending_push_work())
             or (
                 self.ec_connector is not None
@@ -4173,8 +4302,11 @@ class Scheduler(SchedulerInterface):
             request.status = RequestStatus.WAITING
 
         elif request.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
-            # Streaming input request waiting for more input.
-            assert not request.streaming_queue
+            # Streaming input request waiting for more input, or for its
+            # deferred update's state restore.
+            assert (
+                not request.streaming_queue or request in self._deferred_session_updates
+            )
             return False
 
         return True

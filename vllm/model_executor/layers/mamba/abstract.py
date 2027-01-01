@@ -150,6 +150,7 @@ class MambaBase(AttentionLayerBase):
             num_prefill_checkpoint_blocks=int(checkpoint_alignment is not None),
             prefill_checkpoint_alignment=checkpoint_alignment,
             prefill_chunk_alignment=self.get_prefill_chunk_alignment(),
+            num_state_checkpoint_blocks=vllm_config.cache_config.num_state_checkpoints,
         )
 
     def get_attn_backend(self) -> type[AttentionBackend]:

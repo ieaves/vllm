@@ -4103,6 +4103,27 @@ class VllmConfig:
         return self
 
     @model_validator(mode="after")
+    def validate_num_state_checkpoints(self) -> "VllmConfig":
+        """Reject state checkpoints with features that move or defer the state."""
+        if self.cache_config.num_state_checkpoints == 0:
+            return self
+        conflicts = [
+            flag
+            for flag, enabled in (
+                ("--enable-prefix-caching", self.cache_config.enable_prefix_caching),
+                ("--use-replayssm", self.cache_config.use_replayssm),
+                ("--speculative-config", self.speculative_config is not None),
+            )
+            if enabled
+        ]
+        if conflicts:
+            raise ValueError(
+                "--num-state-checkpoints cannot be combined with "
+                + ", ".join(conflicts)
+            )
+        return self
+
+    @model_validator(mode="after")
     def validate_mamba_ssm_cache_dtype(self) -> "VllmConfig":
         """Check the SSM state dtype against what the Mamba backends declare."""
         ssm_dtype = self.cache_config.mamba_ssm_cache_dtype
